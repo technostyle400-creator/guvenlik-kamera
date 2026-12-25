@@ -52,6 +52,7 @@ class MainActivity : ComponentActivity() {
         var useFront by remember { mutableStateOf(false) }
         var motion by remember { mutableStateOf(true) }
         var sens by remember { mutableStateOf(2) }
+        var screenShare by remember { mutableStateOf(false) }
 
         // İsteğe bağlı güncelleme
         var update by remember { mutableStateOf<Updater.Info?>(null) }
@@ -64,9 +65,15 @@ class MainActivity : ComponentActivity() {
                 useFront = useFront, onUseFront = { useFront = it },
                 motion = motion, onMotion = { motion = it },
                 sens = sens, onSens = { sens = it },
+                screenShare = screenShare, onScreenShare = { screenShare = it },
                 onStartCamera = {
                     prefs().edit().putString("room", room.trim()).apply()
                     CameraService.start(this, room.trim(), useFront, motion, sens)
+                    screen = Screen.CAMERA_RUNNING
+                },
+                onStartScreen = { data ->
+                    prefs().edit().putString("room", room.trim()).apply()
+                    CameraService.startScreen(this, room.trim(), data)
                     screen = Screen.CAMERA_RUNNING
                 },
                 onAdmin = {
@@ -143,17 +150,35 @@ class MainActivity : ComponentActivity() {
         useFront: Boolean, onUseFront: (Boolean) -> Unit,
         motion: Boolean, onMotion: (Boolean) -> Unit,
         sens: Int, onSens: (Int) -> Unit,
-        onStartCamera: () -> Unit, onAdmin: () -> Unit
+        screenShare: Boolean, onScreenShare: (Boolean) -> Unit,
+        onStartCamera: () -> Unit, onStartScreen: (Intent) -> Unit, onAdmin: () -> Unit
     ) {
         val ctx = this
         var pinDialog by remember { mutableStateOf(false) }
+        var pendingScreen by remember { mutableStateOf(false) }
+
+        // Ekran yakalama izni (sistem diyaloğu)
+        val screenLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartActivityForResult()
+        ) { res ->
+            if (res.resultCode == android.app.Activity.RESULT_OK && res.data != null) onStartScreen(res.data!!)
+        }
+        fun launchProjection() {
+            val mpm = getSystemService(android.media.projection.MediaProjectionManager::class.java)
+            screenLauncher.launch(mpm.createScreenCaptureIntent())
+        }
 
         val permLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestMultiplePermissions()
         ) { result ->
-            val okCam = result[Manifest.permission.CAMERA] ?: hasPerm(Manifest.permission.CAMERA)
             val okMic = result[Manifest.permission.RECORD_AUDIO] ?: hasPerm(Manifest.permission.RECORD_AUDIO)
-            if (okCam && okMic) onStartCamera()
+            if (pendingScreen) {
+                pendingScreen = false
+                if (okMic) launchProjection()
+            } else {
+                val okCam = result[Manifest.permission.CAMERA] ?: hasPerm(Manifest.permission.CAMERA)
+                if (okCam && okMic) onStartCamera()
+            }
         }
 
         Column(
@@ -177,39 +202,61 @@ class MainActivity : ComponentActivity() {
                 style = MaterialTheme.typography.labelSmall, color = Color.Gray)
             Spacer(Modifier.height(16.dp))
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(checked = useFront, onCheckedChange = onUseFront)
-                Spacer(Modifier.width(8.dp))
-                Text(if (useFront) "Ön kamera" else "Arka kamera")
+            Text("Yayın kaynağı", style = MaterialTheme.typography.labelMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = !screenShare, onClick = { onScreenShare(false) }, label = { Text("Kamera") })
+                FilterChip(selected = screenShare, onClick = { onScreenShare(true) }, label = { Text("Ekran") })
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Switch(checked = motion, onCheckedChange = onMotion)
-                Spacer(Modifier.width(8.dp))
-                Text("Hareket algılama")
-            }
-            if (motion) {
-                Spacer(Modifier.height(8.dp))
-                Text("Hassasiyet", style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(1 to "Düşük", 2 to "Orta", 3 to "Yüksek").forEach { (v, label) ->
-                        FilterChip(selected = sens == v, onClick = { onSens(v) }, label = { Text(label) })
+            Spacer(Modifier.height(12.dp))
+
+            if (!screenShare) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = useFront, onCheckedChange = onUseFront)
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (useFront) "Ön kamera" else "Arka kamera")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = motion, onCheckedChange = onMotion)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Hareket algılama")
+                }
+                if (motion) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Hassasiyet", style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(1 to "Düşük", 2 to "Orta", 3 to "Yüksek").forEach { (v, label) ->
+                            FilterChip(selected = sens == v, onClick = { onSens(v) }, label = { Text(label) })
+                        }
                     }
                 }
+            } else {
+                Text("Telefonun ekranı yayınlanır (hareket algılama kapalı).",
+                    style = MaterialTheme.typography.labelSmall, color = Color.Gray)
             }
             Spacer(Modifier.height(24.dp))
 
             Button(
                 onClick = {
                     if (room.trim().length < 4) return@Button
-                    val perms = buildList {
-                        add(Manifest.permission.CAMERA); add(Manifest.permission.RECORD_AUDIO)
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-                            add(Manifest.permission.POST_NOTIFICATIONS)
-                    }.toTypedArray()
-                    if (perms.all { hasPerm(it) }) onStartCamera() else permLauncher.launch(perms)
+                    if (screenShare) {
+                        val perms = buildList {
+                            add(Manifest.permission.RECORD_AUDIO)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                        }.toTypedArray()
+                        if (perms.all { hasPerm(it) }) launchProjection()
+                        else { pendingScreen = true; permLauncher.launch(perms) }
+                    } else {
+                        val perms = buildList {
+                            add(Manifest.permission.CAMERA); add(Manifest.permission.RECORD_AUDIO)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                        }.toTypedArray()
+                        if (perms.all { hasPerm(it) }) onStartCamera() else permLauncher.launch(perms)
+                    }
                 },
                 enabled = room.trim().length >= 4, modifier = Modifier.fillMaxWidth()
-            ) { Text("📷  Bu telefonu KAMERA yap") }
+            ) { Text(if (screenShare) "🖥  Ekranı paylaş" else "📷  Bu telefonu KAMERA yap") }
 
             Spacer(Modifier.height(12.dp))
             OutlinedButton(
@@ -289,6 +336,8 @@ class MainActivity : ComponentActivity() {
         var device by remember { mutableStateOf<JSONObject?>(null) }
         var lastMotion by remember { mutableStateOf<String?>(null) }
         var alertsOn by remember { mutableStateOf(AlertService.running) }
+        var talking by remember { mutableStateOf(false) }
+        var recording by remember { mutableStateOf(false) }
 
         val notifLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -297,6 +346,9 @@ class MainActivity : ComponentActivity() {
                 AlertService.start(ctx, room); alertsOn = true
             }
         }
+        val micLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted -> if (granted) { talking = true; /* viewer.talk set below via effect */ } }
 
         val renderer = remember {
             SurfaceViewRenderer(ctx).apply { setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT) }
@@ -314,6 +366,8 @@ class MainActivity : ComponentActivity() {
             viewer.start(room)
             onDispose { viewer.stop() }
         }
+        LaunchedEffect(talking) { viewer.talk(talking) }
+        LaunchedEffect(device) { device?.let { recording = it.optBoolean("recording", recording) } }
 
         Column(Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState())) {
             Text("Oda: $room  •  $status", style = MaterialTheme.typography.labelLarge)
@@ -345,6 +399,23 @@ class MainActivity : ComponentActivity() {
                 OutlinedButton(onClick = { viewer.switchCamera() }) { Text("Ön/Arka çevir") }
                 OutlinedButton(onClick = { viewer.requestStatus() }) { Text("Durumu yenile") }
             }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                FilledTonalButton(onClick = {
+                    if (talking) talking = false
+                    else {
+                        if (hasPerm(Manifest.permission.RECORD_AUDIO)) talking = true
+                        else micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }) { Text(if (talking) "🎙 Konuşuyor (kapat)" else "🎙 Bas-konuş") }
+
+                FilledTonalButton(onClick = {
+                    if (recording) { viewer.recStop(); recording = false }
+                    else { viewer.recStart(); recording = true }
+                }) { Text(if (recording) "⏹ Kaydı durdur" else "⏺ Kayıt başlat") }
+            }
+            Text("Kayıt, kamera-telefonun deposuna yazılır. Konuşma karşı telefonun hoparlöründen duyulur.",
+                style = MaterialTheme.typography.labelSmall, color = Color.Gray)
             Spacer(Modifier.height(8.dp))
             Button(
                 onClick = {
@@ -383,6 +454,9 @@ class MainActivity : ComponentActivity() {
                     InfoRow("Depolama boş", "${j.optDouble("storageFreeGB", 0.0)} / ${j.optDouble("storageTotalGB", 0.0)} GB")
                     InfoRow("Ağ", j.optString("network", "?") + (if (j.has("linkMbps")) " (~${j.optInt("linkMbps")} Mbps)" else ""))
                     InfoRow("Kamera / Mikrofon", (if (j.optBoolean("cam")) "Açık" else "Kapalı") + " / " + (if (j.optBoolean("mic")) "Açık" else "Kapalı"))
+                    InfoRow("Kaynak", j.optString("mode", "kamera"))
+                    InfoRow("Kayıt", if (j.optBoolean("recording")) "⏺ Sürüyor" else "Kapalı")
+                    j.optString("lastRec").takeIf { it.isNotBlank() }?.let { InfoRow("Son kayıt", it) }
                     InfoRow("Çalışma süresi", fmtUptime(j.optLong("uptime", 0)))
                     InfoRow("Model", j.optString("model", "?"))
                     InfoRow("Sürüm", j.optString("android", "?"))

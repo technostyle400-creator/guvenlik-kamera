@@ -27,6 +27,8 @@ class AdminViewer(
     private var signaling: Signaling? = null
     private var peer: PeerConnection? = null
     private var remoteVideo: VideoTrack? = null
+    private var localAudioSource: org.webrtc.AudioSource? = null
+    private var localAudioTrack: org.webrtc.AudioTrack? = null
 
     fun start(roomCode: String) {
         RtcCore.init(context)
@@ -62,6 +64,7 @@ class AdminViewer(
         val pc = peer ?: return
         pc.setRemoteDescription(
             SimpleSdpObserver(onOk = {
+                addLocalMic(pc)
                 pc.createAnswer(SimpleSdpObserver(onOk = { desc ->
                     desc ?: return@SimpleSdpObserver
                     pc.setLocalDescription(SimpleSdpObserver(), desc)
@@ -111,18 +114,40 @@ class AdminViewer(
         )
     }
 
+    /** Admin mikrofonunu peer'e ekle (bas-konuş). Varsayılan kapalı. */
+    private fun addLocalMic(pc: PeerConnection) {
+        if (localAudioTrack != null) return
+        try {
+            val src = RtcCore.factory.createAudioSource(MediaConstraints())
+            val track = RtcCore.factory.createAudioTrack("adm-audio", src)
+            track.setEnabled(false)
+            pc.addTrack(track, listOf("gk-admin"))
+            localAudioSource = src
+            localAudioTrack = track
+        } catch (e: Exception) { Log.w(tag, "mic eklenemedi", e) }
+    }
+
     // ---- Uzaktan komutlar ----
     fun camOn() = signaling?.send(Sig.cmd("cam_on"))
     fun camOff() = signaling?.send(Sig.cmd("cam_off"))
     fun micOn() = signaling?.send(Sig.cmd("mic_on"))
     fun micOff() = signaling?.send(Sig.cmd("mic_off"))
     fun switchCamera() = signaling?.send(Sig.cmd("switch"))
+    fun recStart() = signaling?.send(Sig.cmd("rec_start"))
+    fun recStop() = signaling?.send(Sig.cmd("rec_stop"))
+
+    /** Bas-konuş: admin mikrofonunu aç/kapat (karşı telefon duyar). */
+    fun talk(on: Boolean) { localAudioTrack?.setEnabled(on) }
+    fun canTalk() = localAudioTrack != null
 
     fun stop() {
         try { signaling?.send(Sig.cmd("bye")) } catch (_: Exception) {}
         try { remoteVideo?.removeSink(renderer) } catch (_: Exception) {}
         try { peer?.dispose() } catch (_: Exception) {}
         peer = null
+        try { localAudioTrack?.dispose() } catch (_: Exception) {}
+        try { localAudioSource?.dispose() } catch (_: Exception) {}
+        localAudioTrack = null; localAudioSource = null
         try { renderer.release() } catch (_: Exception) {}
         signaling?.close(); signaling = null
     }

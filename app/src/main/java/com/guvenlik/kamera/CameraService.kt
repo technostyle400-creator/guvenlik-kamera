@@ -7,11 +7,14 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.DisplayMetrics
 import android.util.Log
 import org.json.JSONObject
 import org.webrtc.Camera2Enumerator
@@ -19,18 +22,24 @@ import org.webrtc.CameraVideoCapturer
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
+import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * Duvardaki telefon (KAMERA modu).
- * Önplan servisi; ekranda görüntü göstermez, kilit ekranında/arka planda yayına devam eder.
- * Admin bağlanınca kamera+mikrofon yayını başlar. Ayrıca:
- *   - Hareket algılama -> olay yayını (admin bildirimi)
- *   - Cihaz durumu (pil/depolama/ağ) -> admin paneline periyodik yayın
+ * Duvardaki telefon (KAMERA modu). Önplan servisi; ekranda görüntü göstermez.
+ * Kamera VEYA ekran yayınlar. Admin bağlanınca yayın başlar. Ayrıca:
+ *   - Hareket algılama -> olay yayını
+ *   - Cihaz durumu -> admin paneli
+ *   - Uzaktan KAYIT (video+ses mp4) başlat/durdur
+ *   - İki yönlü ses (admin konuşur, buradan duyulur) otomatik desteklenir
  */
 class CameraService : Service() {
 
@@ -51,13 +60,15 @@ class CameraService : Service() {
     @Volatile private var capturing = false
     @Volatile private var micEnabled = true
     private var usingFront = false
-    private val captureW = 1280
-    private val captureH = 720
+    private var screenMode = false
+    private var projectionData: Intent? = null
+    private var captureW = 1280
+    private var captureH = 720
     private val captureFps = 24
 
     private var roomCode: String = ""
 
-    // Hareket algılama
+    // Hareket
     private var motionEnabled = true
     private var sensitivity = 2
     private var motionDetector: MotionDetector? = null
@@ -65,13 +76,14 @@ class CameraService : Service() {
     @Volatile private var lastMotionCheck = 0L
     private val motionIntervalMs = 220L
 
-    // Durum yayını
+    // Kayıt
+    private var recorder: Recorder? = null
+    @Volatile private var recording = false
+    private var lastRecFile: String? = null
+
     private val statusHandler = Handler(Looper.getMainLooper())
     private val statusRunnable = object : Runnable {
-        override fun run() {
-            publishStatus()
-            statusHandler.postDelayed(this, 15_000L)
-        }
+        override fun run() { publishStatus(); statusHandler.postDelayed(this, 15_000L) }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -85,6 +97,11 @@ class CameraService : Service() {
         usingFront = intent?.getBooleanExtra(EXTRA_FRONT, false) ?: false
         motionEnabled = intent?.getBooleanExtra(EXTRA_MOTION, true) ?: true
         sensitivity = intent?.getIntExtra(EXTRA_SENS, 2) ?: 2
+        screenMode = intent?.getStringExtra(EXTRA_MODE) == MODE_SCREEN
+        if (screenMode) {
+            projectionData = intent?.getParcelableExtra(EXTRA_PROJECTION)
+            motionEnabled = false // ekranda hareket algılama anlamsız
+        }
 
         startForegroundSafe()
         acquireWakeLock()
@@ -104,24 +121,21 @@ class CameraService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(channelId, "Kamera servisi", NotificationManager.IMPORTANCE_MIN).apply {
-                setShowBadge(false)
-                lockscreenVisibility = Notification.VISIBILITY_SECRET
+                setShowBadge(false); lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             nm.createNotificationChannel(ch)
         }
         val n = Notification.Builder(this, channelId)
-            .setContentTitle("Güvenlik kamerası aktif")
+            .setContentTitle(if (screenMode) "Ekran paylaşımı aktif" else "Güvenlik kamerası aktif")
             .setContentText("Oda: $roomCode")
-            .setSmallIcon(R.drawable.ic_cam)
-            .setOngoing(true)
-            .build()
+            .setSmallIcon(R.drawable.ic_cam).setOngoing(true).build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID, n,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
+            val type = if (screenMode)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            else
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            startForeground(NOTIF_ID, n, type)
         } else {
             startForeground(NOTIF_ID, n)
         }
@@ -131,17 +145,17 @@ class CameraService : Service() {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "guvenlikcam:wl").apply {
-            setReferenceCounted(false)
-            acquire(12 * 60 * 60 * 1000L)
+            setReferenceCounted(false); acquire(12 * 60 * 60 * 1000L)
         }
     }
 
     // ---- Yerel medya ----
     private fun buildLocalMedia() {
         val factory = RtcCore.factory
-        capturer = createCameraCapturer(usingFront)
+        computeCaptureSize()
+        capturer = if (screenMode) createScreenCapturer() else createCameraCapturer(usingFront)
         surfaceHelper = SurfaceTextureHelper.create("CamThread", RtcCore.eglBase.eglBaseContext)
-        videoSource = factory.createVideoSource(false)
+        videoSource = factory.createVideoSource(screenMode) // ekran için isScreencast=true
         capturer?.initialize(surfaceHelper, applicationContext, videoSource!!.capturerObserver)
         videoTrack = factory.createVideoTrack("video0", videoSource)
 
@@ -149,8 +163,31 @@ class CameraService : Service() {
         audioTrack = factory.createAudioTrack("audio0", audioSource)
         audioTrack?.setEnabled(micEnabled)
 
-        setupMotion()
+        if (!screenMode) setupMotion()
         startCapture()
+    }
+
+    private fun computeCaptureSize() {
+        if (screenMode) {
+            val m = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            (getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay.getRealMetrics(m)
+            var w = m.widthPixels; var h = m.heightPixels
+            val maxSide = 1280
+            val scale = maxSide.toFloat() / maxOf(w, h)
+            if (scale < 1f) { w = (w * scale).toInt(); h = (h * scale).toInt() }
+            // çift sayı (kodlayıcı ister)
+            captureW = w / 2 * 2; captureH = h / 2 * 2
+        } else {
+            captureW = 1280; captureH = 720
+        }
+    }
+
+    private fun createScreenCapturer(): VideoCapturer? {
+        val data = projectionData ?: return null
+        return ScreenCapturerAndroid(data, object : MediaProjection.Callback() {
+            override fun onStop() { Log.i(tag, "ekran paylaşımı sistemce durduruldu") }
+        })
     }
 
     private fun setupMotion() {
@@ -160,29 +197,20 @@ class CameraService : Service() {
             val now = System.currentTimeMillis()
             if (now - lastMotionCheck < motionIntervalMs) return@VideoSink
             lastMotionCheck = now
-            try {
-                if (motionDetector?.process(frame) == true) onMotion()
-            } catch (e: Exception) {
-                Log.w(tag, "motion işleme", e)
-            }
+            try { if (motionDetector?.process(frame) == true) onMotion() }
+            catch (e: Exception) { Log.w(tag, "motion", e) }
         }
         videoTrack?.addSink(motionSink)
     }
 
     private fun onMotion() {
-        Log.i(tag, "HAREKET algılandı")
-        val j = JSONObject()
-            .put("type", "motion")
-            .put("ts", System.currentTimeMillis())
-        signaling?.sendEvent(j)
+        signaling?.sendEvent(JSONObject().put("type", "motion").put("ts", System.currentTimeMillis()))
     }
 
     private fun createCameraCapturer(front: Boolean): VideoCapturer? {
         val enumerator = Camera2Enumerator(applicationContext)
         val names = enumerator.deviceNames
-        names.firstOrNull { enumerator.isFrontFacing(it) == front }?.let {
-            return enumerator.createCapturer(it, null)
-        }
+        names.firstOrNull { enumerator.isFrontFacing(it) == front }?.let { return enumerator.createCapturer(it, null) }
         names.firstOrNull()?.let { return enumerator.createCapturer(it, null) }
         return null
     }
@@ -194,35 +222,63 @@ class CameraService : Service() {
             videoTrack?.setEnabled(true)
             motionDetector?.reset()
             capturing = true
-            Log.i(tag, "kamera açıldı")
-        } catch (e: Exception) {
-            Log.e(tag, "startCapture hata", e)
-        }
+        } catch (e: Exception) { Log.e(tag, "startCapture", e) }
     }
 
     private fun stopCapture() {
         if (!capturing) return
-        try {
-            videoTrack?.setEnabled(false)
-            capturer?.stopCapture()
-        } catch (e: Exception) {
-            Log.w(tag, "stopCapture", e)
-        }
+        try { videoTrack?.setEnabled(false); capturer?.stopCapture() } catch (e: Exception) { Log.w(tag, "stopCapture", e) }
         capturing = false
-        Log.i(tag, "kamera kapatıldı")
     }
 
     private fun switchCamera() {
+        if (screenMode) return
         (capturer as? CameraVideoCapturer)?.switchCamera(null)
         usingFront = !usingFront
         motionDetector?.reset()
     }
 
+    // ---- Kayıt ----
+    private fun startRecording() {
+        if (recording) return
+        val vt = videoTrack ?: return
+        try {
+            val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
+            if (!dir.exists()) dir.mkdirs()
+            val name = "kayit_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+            val file = File(dir, name)
+            val rec = Recorder(RtcCore.eglBase.eglBaseContext, file, captureW, captureH, captureFps)
+            rec.start()
+            vt.addSink(rec.videoSink())
+            recorder = rec
+            recording = true
+            lastRecFile = file.absolutePath
+            Log.i(tag, "KAYIT başladı: $name")
+        } catch (e: Exception) {
+            Log.e(tag, "kayıt başlatılamadı", e)
+            recording = false
+        }
+        publishStatus()
+    }
+
+    private fun stopRecording() {
+        if (!recording) return
+        val rec = recorder
+        try { rec?.videoSink()?.let { videoTrack?.removeSink(it) } } catch (_: Exception) {}
+        val file = try { rec?.stop() } catch (e: Exception) { Log.w(tag, "kayıt durdurma", e); null }
+        recorder = null
+        recording = false
+        lastRecFile = file?.absolutePath
+        file?.let {
+            signaling?.sendEvent(JSONObject().put("type", "rec_done").put("name", it.name).put("ts", System.currentTimeMillis()))
+        }
+        publishStatus()
+    }
+
     // ---- Sinyalleşme ----
     private fun startSignaling() {
         signaling = Signaling(
-            roomCode = roomCode,
-            role = Signaling.Role.CAM,
+            roomCode = roomCode, role = Signaling.Role.CAM,
             onMessage = { _, json -> handleSignal(json) }
         ).also { it.connect() }
     }
@@ -230,10 +286,8 @@ class CameraService : Service() {
     private fun handleSignal(j: JSONObject) {
         when (j.optString("type")) {
             "join" -> { createPeerAndOffer(); publishStatus() }
-            "answer" -> {
-                val sdp = SessionDescription(SessionDescription.Type.ANSWER, j.getString("sdp"))
-                peer?.setRemoteDescription(SimpleSdpObserver(), sdp)
-            }
+            "answer" -> peer?.setRemoteDescription(SimpleSdpObserver(),
+                SessionDescription(SessionDescription.Type.ANSWER, j.getString("sdp")))
             "ice" -> peer?.addIceCandidate(Sig.toIce(j))
             "cmd" -> handleCmd(j.optString("action"))
         }
@@ -249,24 +303,26 @@ class CameraService : Service() {
             "status" -> publishStatus()
             "motion_on" -> motionEnabled = true
             "motion_off" -> motionEnabled = false
+            "rec_start" -> startRecording()
+            "rec_stop" -> stopRecording()
             "bye" -> disposePeer()
         }
-        if (action == "cam_on" || action == "cam_off" || action == "mic_on" || action == "mic_off")
-            publishStatus()
+        if (action in setOf("cam_on", "cam_off", "mic_on", "mic_off")) publishStatus()
     }
 
     private fun publishStatus() {
         try {
-            signaling?.sendEvent(DeviceInfo.collect(applicationContext, capturing, micEnabled))
-        } catch (e: Exception) {
-            Log.w(tag, "status yayını", e)
-        }
+            val j = DeviceInfo.collect(applicationContext, capturing, micEnabled)
+            j.put("recording", recording)
+            j.put("mode", if (screenMode) "ekran" else "kamera")
+            lastRecFile?.let { j.put("lastRec", File(it).name) }
+            signaling?.sendEvent(j)
+        } catch (e: Exception) { Log.w(tag, "status", e) }
     }
 
     private fun createPeerAndOffer() {
         disposePeer()
         if (!capturing) startCapture()
-
         val pc = RtcCore.factory.createPeerConnection(
             RtcCore.rtcConfig(),
             object : PeerConnection.Observer {
@@ -287,7 +343,7 @@ class CameraService : Service() {
 
         val streamId = listOf("gk-stream")
         videoTrack?.let { pc.addTrack(it, streamId) }
-        audioTrack?.let { pc.addTrack(it, streamId) }
+        audioTrack?.let { pc.addTrack(it, streamId) }  // sendrecv -> admin'den gelen sesi de kabul eder
         peer = pc
 
         pc.createOffer(SimpleSdpObserver(onOk = { desc ->
@@ -297,14 +353,12 @@ class CameraService : Service() {
         }), MediaConstraints())
     }
 
-    private fun disposePeer() {
-        try { peer?.dispose() } catch (_: Exception) {}
-        peer = null
-    }
+    private fun disposePeer() { try { peer?.dispose() } catch (_: Exception) {}; peer = null }
 
     private fun stopEverything() {
         running = false
         statusHandler.removeCallbacks(statusRunnable)
+        if (recording) stopRecording()
         disposePeer()
         signaling?.close(); signaling = null
         try { motionSink?.let { videoTrack?.removeSink(it) } } catch (_: Exception) {}
@@ -318,8 +372,7 @@ class CameraService : Service() {
         try { audioTrack?.dispose() } catch (_: Exception) {}
         try { audioSource?.dispose() } catch (_: Exception) {}
         capturer = null; surfaceHelper = null
-        videoTrack = null; videoSource = null
-        audioTrack = null; audioSource = null
+        videoTrack = null; videoSource = null; audioTrack = null; audioSource = null
         if (wakeLock?.isHeld == true) wakeLock?.release()
         wakeLock = null
     }
@@ -331,6 +384,9 @@ class CameraService : Service() {
         const val EXTRA_FRONT = "front"
         const val EXTRA_MOTION = "motion"
         const val EXTRA_SENS = "sens"
+        const val EXTRA_MODE = "mode"
+        const val EXTRA_PROJECTION = "projection"
+        const val MODE_SCREEN = "screen"
         const val ACTION_STOP = "com.guvenlik.kamera.STOP"
         private const val NOTIF_ID = 42
 
@@ -339,13 +395,19 @@ class CameraService : Service() {
 
         fun start(ctx: Context, room: String, front: Boolean, motion: Boolean, sens: Int) {
             val i = Intent(ctx, CameraService::class.java).apply {
-                putExtra(EXTRA_ROOM, room)
-                putExtra(EXTRA_FRONT, front)
-                putExtra(EXTRA_MOTION, motion)
-                putExtra(EXTRA_SENS, sens)
+                putExtra(EXTRA_ROOM, room); putExtra(EXTRA_FRONT, front)
+                putExtra(EXTRA_MOTION, motion); putExtra(EXTRA_SENS, sens)
+                putExtra(EXTRA_MODE, "camera")
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
-            else ctx.startService(i)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i) else ctx.startService(i)
+        }
+
+        fun startScreen(ctx: Context, room: String, projection: Intent) {
+            val i = Intent(ctx, CameraService::class.java).apply {
+                putExtra(EXTRA_ROOM, room); putExtra(EXTRA_MODE, MODE_SCREEN)
+                putExtra(EXTRA_PROJECTION, projection)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i) else ctx.startService(i)
         }
 
         fun stop(ctx: Context) {

@@ -17,6 +17,9 @@ object RtcCore {
 
     private var initialized = false
 
+    /** Kayıt için mikrofon PCM dinleyicisi (data, sampleRate, kanal). Aktif kayıt bağlanır. */
+    @Volatile var audioTap: ((ByteArray, Int, Int) -> Unit)? = null
+
     @Synchronized
     fun init(context: Context) {
         if (initialized) return
@@ -35,6 +38,9 @@ object RtcCore {
         val audioModule = JavaAudioDeviceModule.builder(app)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
+            .setSamplesReadyCallback { samples ->
+                audioTap?.invoke(samples.data, samples.sampleRate, samples.channelCount)
+            }
             .createAudioDeviceModule()
 
         factory = PeerConnectionFactory.builder()
