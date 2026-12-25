@@ -12,6 +12,7 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Color as GColor
 import android.location.LocationManager
@@ -22,6 +23,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
@@ -31,6 +33,7 @@ import android.widget.TextView
 import org.json.JSONObject
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraVideoCapturer
+import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.PeerConnection
@@ -41,6 +44,7 @@ import org.webrtc.VideoCapturer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 import java.io.File
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -96,6 +100,10 @@ class CameraService : Service() {
     // Siren
     private var sirenPlayer: MediaPlayer? = null
     @Volatile private var sirenOn = false
+
+    // Dosya aktarımı (kayıt indirme)
+    private var fileDc: DataChannel? = null
+    @Volatile private var sendingFile = false
 
     private val statusHandler = Handler(Looper.getMainLooper())
     private val statusRunnable = object : Runnable {
@@ -267,7 +275,7 @@ class CameraService : Service() {
         if (recording) return
         val vt = videoTrack ?: return
         try {
-            val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
+            val dir = recDir()
             if (!dir.exists()) dir.mkdirs()
             val name = "kayit_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
             val file = File(dir, name)
@@ -295,6 +303,7 @@ class CameraService : Service() {
         lastRecFile = file?.absolutePath
         file?.let {
             signaling?.sendEvent(JSONObject().put("type", "rec_done").put("name", it.name).put("ts", System.currentTimeMillis()))
+            copyToGallery(it)   // kamera telefonun Galerisinde görünsün
         }
         publishStatus()
     }
@@ -549,6 +558,10 @@ class CameraService : Service() {
         audioTrack?.let { pc.addTrack(it, streamId) }  // sendrecv -> admin'den gelen sesi de kabul eder
         peer = pc
 
+        // Kayıt indirme için veri kanalı
+        try { setupFileChannel(pc.createDataChannel("files", DataChannel.Init())) }
+        catch (e: Exception) { Log.w(tag, "datachannel", e) }
+
         pc.createOffer(SimpleSdpObserver(onOk = { desc ->
             desc ?: return@SimpleSdpObserver
             pc.setLocalDescription(SimpleSdpObserver(), desc)
@@ -556,7 +569,91 @@ class CameraService : Service() {
         }), MediaConstraints())
     }
 
-    private fun disposePeer() { try { peer?.dispose() } catch (_: Exception) {}; peer = null }
+    // ---- Dosya aktarımı (DataChannel) ----
+    private fun recDir(): File = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: filesDir
+
+    private fun setupFileChannel(dc: DataChannel) {
+        fileDc = dc
+        dc.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onStateChange() {}
+            override fun onMessage(buffer: DataChannel.Buffer) {
+                if (buffer.binary) return
+                try {
+                    val bytes = ByteArray(buffer.data.remaining()); buffer.data.get(bytes)
+                    val j = JSONObject(String(bytes, Charsets.UTF_8))
+                    when (j.optString("op")) {
+                        "list" -> sendFileList()
+                        "get" -> sendFile(j.optString("name"))
+                    }
+                } catch (e: Exception) { Log.w(tag, "dc msg", e) }
+            }
+        })
+    }
+
+    private fun dcSendText(s: String) {
+        fileDc?.send(DataChannel.Buffer(ByteBuffer.wrap(s.toByteArray(Charsets.UTF_8)), false))
+    }
+
+    private fun sendFileList() {
+        val arr = org.json.JSONArray()
+        recDir().listFiles { f -> f.isFile && f.name.endsWith(".mp4") }?.sortedByDescending { it.lastModified() }
+            ?.forEach { f -> arr.put(JSONObject().put("name", f.name).put("size", f.length()).put("ts", f.lastModified())) }
+        dcSendText(JSONObject().put("op", "list").put("files", arr).toString())
+    }
+
+    private fun sendFile(name: String) {
+        // Güvenlik: yalnızca kendi kayıt klasöründeki .mp4; yol gezinmesi yok
+        if (sendingFile) { dcSendText(JSONObject().put("op", "err").put("msg", "Önceki aktarım sürüyor").toString()); return }
+        if (name.contains("/") || name.contains("\\") || !name.endsWith(".mp4")) return
+        val file = File(recDir(), name)
+        if (!file.exists() || file.parentFile != recDir()) return
+        sendingFile = true
+        Thread {
+            try {
+                dcSendText(JSONObject().put("op", "begin").put("name", name).put("size", file.length()).toString())
+                file.inputStream().use { input ->
+                    val buf = ByteArray(16 * 1024)
+                    var n: Int
+                    while (input.read(buf).also { n = it } != -1) {
+                        val dc = fileDc ?: break
+                        if (dc.state() != DataChannel.State.OPEN) break
+                        // Akış kontrolü: tampon şiştiyse bekle
+                        var guard = 0
+                        while ((fileDc?.bufferedAmount() ?: 0) > 1_000_000L && guard++ < 2000) Thread.sleep(5)
+                        dc.send(DataChannel.Buffer(ByteBuffer.wrap(buf.copyOf(n)), true))
+                    }
+                }
+                dcSendText(JSONObject().put("op", "end").put("name", name).toString())
+            } catch (e: Exception) { Log.w(tag, "sendFile", e) }
+            finally { sendingFile = false }
+        }.start()
+    }
+
+    private fun copyToGallery(file: File) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        Thread {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
+                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/GuvenlikKamera")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val cr = contentResolver
+                val uri = cr.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return@Thread
+                cr.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                values.clear(); values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                cr.update(uri, values, null, null)
+                Log.i(tag, "galeriye eklendi: ${file.name}")
+            } catch (e: Exception) { Log.w(tag, "galeri", e) }
+        }.start()
+    }
+
+    private fun disposePeer() {
+        try { fileDc?.dispose() } catch (_: Exception) {}; fileDc = null
+        try { peer?.dispose() } catch (_: Exception) {}; peer = null
+    }
 
     private fun stopEverything() {
         running = false

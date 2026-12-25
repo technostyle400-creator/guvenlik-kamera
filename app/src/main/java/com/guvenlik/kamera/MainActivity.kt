@@ -36,6 +36,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
@@ -388,6 +389,8 @@ class MainActivity : ComponentActivity() {
         var recording by remember { mutableStateOf(false) }
         var lastLoc by remember { mutableStateOf<Triple<Double, Double, Float>?>(null) }
         var msgDialog by remember { mutableStateOf(false) }
+        var files by remember { mutableStateOf<JSONArray?>(null) }
+        var xfer by remember { mutableStateOf<String?>(null) }
 
         val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { g ->
             if (g || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) { AlertService.start(ctx, room); alertsOn = true }
@@ -402,7 +405,11 @@ class MainActivity : ComponentActivity() {
                 onState = { s -> status = s },
                 onMotion = { ts -> lastMotion = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ts)) },
                 onStatus = { j -> device = j },
-                onLocation = { lat, lon, acc -> lastLoc = Triple(lat, lon, acc) })
+                onLocation = { lat, lon, acc -> lastLoc = Triple(lat, lon, acc) },
+                onFiles = { arr -> files = arr },
+                onTransfer = { name, pct, done, path ->
+                    xfer = if (done) "$name indirildi → ${path ?: ""}" else "$name indiriliyor… %$pct"
+                })
         }
         DisposableEffect(Unit) { viewer.start(room); onDispose { viewer.stop() } }
         LaunchedEffect(talking) { viewer.talk(talking) }
@@ -539,6 +546,32 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                }
+
+                SectionCard("Kayıtlar") {
+                    OutlinedButton(onClick = { viewer.requestFiles() }, modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)) { Text("🔄 Kayıtları getir") }
+                    xfer?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Accent) }
+                    val arr = files
+                    if (arr == null) Text("Henüz liste alınmadı.", style = MaterialTheme.typography.bodySmall, color = Muted)
+                    else if (arr.length() == 0) Text("Kayıt yok.", style = MaterialTheme.typography.bodySmall, color = Muted)
+                    else {
+                        for (i in 0 until arr.length()) {
+                            val f = arr.optJSONObject(i) ?: continue
+                            val name = f.optString("name")
+                            val mb = f.optLong("size") / 1048576.0
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(name, style = MaterialTheme.typography.bodySmall, color = OnBg)
+                                    Text("%.1f MB".format(mb), style = MaterialTheme.typography.labelSmall, color = Muted)
+                                }
+                                TextButton(onClick = { viewer.requestFile(name) }) { Text("İndir") }
+                            }
+                        }
+                    }
+                    Text("İndirilenler telefonun İndirilenler/GuvenlikKamera klasörüne kaydedilir.",
+                        style = MaterialTheme.typography.labelSmall, color = Muted)
                 }
 
                 DeviceStatusCard(device)
