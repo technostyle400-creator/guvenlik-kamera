@@ -13,8 +13,8 @@ android {
         applicationId = "com.guvenlik.kamera"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.4"
+        versionCode = 6
+        versionName = "1.5"
     }
 
     compileOptions {
@@ -45,4 +45,6 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.webrtc)
     implementation(libs.paho)
+    implementation(libs.zxing.core)
+    implementation(libs.zxing.embedded)
 }

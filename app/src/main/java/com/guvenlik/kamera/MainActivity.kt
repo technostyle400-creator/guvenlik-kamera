@@ -13,6 +13,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -26,12 +27,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONObject
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
@@ -154,6 +158,11 @@ class MainActivity : ComponentActivity() {
         val ctx = this
         var pinDialog by remember { mutableStateOf(false) }
         var pendingScreen by remember { mutableStateOf(false) }
+        var qrDialog by remember { mutableStateOf(false) }
+
+        val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+            result.contents?.let { onRoom(QrUtil.parse(it)) }
+        }
 
         val screenLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.StartActivityForResult()
@@ -190,6 +199,20 @@ class MainActivity : ComponentActivity() {
                     )
                     Text("İki telefonda da aynı kod girilir. Gizli tutun.",
                         style = MaterialTheme.typography.bodySmall, color = Muted)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                scanLauncher.launch(ScanOptions().apply {
+                                    setPrompt("Oda kodu QR'ını tara"); setBeepEnabled(false)
+                                    setOrientationLocked(false); setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                })
+                            }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)
+                        ) { Text("📷 QR tara") }
+                        OutlinedButton(
+                            onClick = { if (valid) qrDialog = true }, enabled = valid,
+                            modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)
+                        ) { Text("⬛ QR göster") }
+                    }
                 }
 
                 SectionCard("Yayın kaynağı") {
@@ -280,6 +303,24 @@ class MainActivity : ComponentActivity() {
             onDismiss = { pinDialog = false },
             onSave = { prefs().edit().putString("pin", it).apply(); pinDialog = false }
         )
+
+        if (qrDialog && valid) {
+            val bmp = remember(room) { QrUtil.make(room.trim()) }
+            AlertDialog(
+                onDismissRequest = { qrDialog = false },
+                title = { Text("Eşleştirme QR'ı") },
+                text = {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Image(bmp.asImageBitmap(), contentDescription = "QR",
+                            modifier = Modifier.size(240.dp))
+                        Spacer(Modifier.height(10.dp))
+                        Text("Diğer telefonda 'QR tara' ile okutun.",
+                            style = MaterialTheme.typography.bodySmall, color = Muted)
+                    }
+                },
+                confirmButton = { TextButton(onClick = { qrDialog = false }) { Text("Kapat") } }
+            )
+        }
     }
 
     // =========================== KAMERA RUNNING ===========================
