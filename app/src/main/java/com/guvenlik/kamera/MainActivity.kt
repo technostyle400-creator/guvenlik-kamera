@@ -391,6 +391,7 @@ class MainActivity : ComponentActivity() {
         var msgDialog by remember { mutableStateOf(false) }
         var files by remember { mutableStateOf<JSONArray?>(null) }
         var xfer by remember { mutableStateOf<String?>(null) }
+        var downloaded by remember { mutableStateOf(false) }
 
         val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { g ->
             if (g || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) { AlertService.start(ctx, room); alertsOn = true }
@@ -409,6 +410,7 @@ class MainActivity : ComponentActivity() {
                 onFiles = { arr -> files = arr },
                 onTransfer = { name, pct, done, path ->
                     xfer = if (done) "$name indirildi → ${path ?: ""}" else "$name indiriliyor… %$pct"
+                    downloaded = done
                 })
         }
         DisposableEffect(Unit) { viewer.start(room); onDispose { viewer.stop() } }
@@ -552,6 +554,10 @@ class MainActivity : ComponentActivity() {
                     OutlinedButton(onClick = { viewer.requestFiles() }, modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp)) { Text("🔄 Kayıtları getir") }
                     xfer?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Accent) }
+                    if (downloaded) {
+                        OutlinedButton(onClick = { viewer.shareLast(ctx) }, modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp)) { Text("📤 Paylaş / gönder (uygulama seç)") }
+                    }
                     val arr = files
                     if (arr == null) Text("Henüz liste alınmadı.", style = MaterialTheme.typography.bodySmall, color = Muted)
                     else if (arr.length() == 0) Text("Kayıt yok.", style = MaterialTheme.typography.bodySmall, color = Muted)

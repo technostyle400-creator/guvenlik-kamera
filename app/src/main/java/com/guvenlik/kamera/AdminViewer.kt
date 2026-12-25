@@ -2,7 +2,9 @@ package com.guvenlik.kamera
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import androidx.core.content.FileProvider
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -51,6 +53,7 @@ class AdminViewer(
     private var dlOut: OutputStream? = null
     private var dlUri: Uri? = null
     private var dlFile: File? = null
+    private var lastSavedUri: Uri? = null
 
     fun start(roomCode: String) {
         RtcCore.init(context)
@@ -232,11 +235,32 @@ class AdminViewer(
                     val v = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                     context.contentResolver.update(it, v, null, null)
                 }
+                lastSavedUri = dlUri
                 path = "İndirilenler/GuvenlikKamera"
-            } else path = dlFile?.absolutePath
+            } else {
+                lastSavedUri = dlFile?.let {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it)
+                }
+                path = dlFile?.absolutePath
+            }
         } catch (e: Exception) { Log.w(tag, "finish", e) }
         onTransfer(dlName ?: "", 100, true, path)
         dlOut = null; dlUri = null; dlFile = null; dlName = null
+    }
+
+    /** Son indirilen kaydı sistem paylaş menüsüyle (tüm uygulamalar / tek tek seç) gönderir. */
+    fun shareLast(ctx: Context): Boolean {
+        val uri = lastSavedUri ?: return false
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(send, "Kaydı gönder").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(chooser)
+        return true
     }
 
     fun requestFiles() { fileDc?.takeIf { it.state() == DataChannel.State.OPEN }
