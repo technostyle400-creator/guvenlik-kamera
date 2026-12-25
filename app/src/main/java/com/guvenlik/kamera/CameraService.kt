@@ -12,6 +12,9 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.content.pm.PackageManager
+import android.graphics.Color as GColor
+import android.location.LocationManager
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Environment
@@ -19,8 +22,12 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.TextView
 import org.json.JSONObject
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraVideoCapturer
@@ -145,10 +152,13 @@ class CameraService : Service() {
             .setSmallIcon(R.drawable.ic_cam).setOngoing(true).build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val type = if (screenMode)
+            var type = if (screenMode)
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             else
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            // Konum izni verilmişse "cihazı bul" için location tipini de ekle
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasLocPerm())
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
             startForeground(NOTIF_ID, n, type)
         } else {
             startForeground(NOTIF_ID, n)
@@ -348,10 +358,101 @@ class CameraService : Service() {
         try {
             val d = dpm(); val c = DeviceAdmin.component(this)
             if (d.isDeviceOwnerApp(packageName)) {
-                d.setGlobalSetting(c, android.provider.Settings.Global.STAY_ON_WHILE_PLUGGED_IN, if (on) "7" else "0")
-                signaling?.sendEvent(JSONObject().put("type", "toast").put("msg", if (on) "Şarjda ekran açık" else "Normal"))
-            } else signaling?.sendEvent(JSONObject().put("type", "toast").put("msg", "Bu ayar yalnızca Device Owner modunda"))
-        } catch (e: Exception) { Log.w(tag, "stayon", e) }
+                d.setGlobalSetting(c, Settings.Global.STAY_ON_WHILE_PLUGGED_IN, if (on) "7" else "0")
+                toast(if (on) "Şarjda ekran açık" else "Normal")
+            } else {
+                // Device Owner değil: WRITE_SECURE_SETTINGS (ADB ile verilmişse) dene
+                Settings.Global.putInt(contentResolver, Settings.Global.STAY_ON_WHILE_PLUGGED_IN, if (on) 7 else 0)
+                toast(if (on) "Şarjda ekran açık" else "Normal")
+            }
+        } catch (e: Exception) { Log.w(tag, "stayon", e)
+            toast("Bu ayar için Device Owner veya ADB izni (WRITE_SECURE_SETTINGS) gerekir") }
+    }
+
+    private fun toast(msg: String) {
+        signaling?.sendEvent(JSONObject().put("type", "toast").put("msg", msg))
+    }
+
+    private fun hasLocPerm() =
+        checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+        checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun reportLocation() {
+        if (!hasLocPerm()) { toast("Konum izni verilmemiş"); return }
+        try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val loc = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            if (loc != null) {
+                signaling?.sendEvent(JSONObject().put("type", "location")
+                    .put("lat", loc.latitude).put("lon", loc.longitude)
+                    .put("acc", loc.accuracy).put("ts", System.currentTimeMillis()))
+            } else toast("Konum alınamadı (henüz sabit yok)")
+        } catch (e: SecurityException) { toast("Konum izni yok") }
+        catch (e: Exception) { Log.w(tag, "locate", e); toast("Konum hatası") }
+    }
+
+    private fun setBrightness(low: Boolean) {
+        if (!Settings.System.canWrite(this)) { toast("Parlaklık izni (WRITE_SETTINGS) verilmemiş"); return }
+        try {
+            val cr = contentResolver
+            val p = getSharedPreferences("gk", MODE_PRIVATE)
+            if (low) {
+                val cur = try { Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS) } catch (_: Exception) { 128 }
+                p.edit().putInt("brightPrev", cur).apply()
+                Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, 1)
+                toast("Ekran karartıldı")
+            } else {
+                val prev = p.getInt("brightPrev", 128)
+                Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, prev)
+                toast("Parlaklık geri alındı")
+            }
+        } catch (e: Exception) { Log.w(tag, "brightness", e); toast("Parlaklık ayarlanamadı") }
+    }
+
+    private var overlayView: TextView? = null
+    private fun showOverlayMessage(text: String) {
+        if (!Settings.canDrawOverlays(this)) { toast("Ekran üzeri çizim izni verilmemiş"); return }
+        statusHandler.post {
+            try {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                removeOverlay(wm)
+                val tv = TextView(this).apply {
+                    this.text = text
+                    setTextColor(GColor.WHITE)
+                    setBackgroundColor(GColor.argb(220, 20, 20, 20))
+                    textSize = 22f
+                    setPadding(48, 48, 48, 48)
+                }
+                val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+                val lp = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                    type,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    android.graphics.PixelFormat.TRANSLUCENT
+                ).apply { gravity = Gravity.CENTER }
+                wm.addView(tv, lp)
+                overlayView = tv
+                statusHandler.postDelayed({ removeOverlay(wm) }, 7000)
+                toast("Mesaj gösterildi")
+            } catch (e: Exception) { Log.w(tag, "overlay", e); toast("Mesaj gösterilemedi") }
+        }
+    }
+    private fun removeOverlay(wm: WindowManager) {
+        try { overlayView?.let { wm.removeView(it) } } catch (_: Exception) {}
+        overlayView = null
+    }
+
+    private fun setAutoLock() {
+        try {
+            val d = dpm(); val c = DeviceAdmin.component(this)
+            if (d.isAdminActive(c)) { d.setMaximumTimeToLock(c, 15_000L); toast("Oto-kilit 15 sn") }
+            else toast("Cihaz yöneticisi etkin değil")
+        } catch (e: Exception) { Log.w(tag, "autolock", e) }
     }
 
     /** Yayını tazele: peer'i kapat, yakalamayı yenile, admin'den yeniden katılmasını iste. */
@@ -376,11 +477,12 @@ class CameraService : Service() {
             "answer" -> peer?.setRemoteDescription(SimpleSdpObserver(),
                 SessionDescription(SessionDescription.Type.ANSWER, j.getString("sdp")))
             "ice" -> peer?.addIceCandidate(Sig.toIce(j))
-            "cmd" -> handleCmd(j.optString("action"))
+            "cmd" -> handleCmd(j)
         }
     }
 
-    private fun handleCmd(action: String) {
+    private fun handleCmd(j: JSONObject) {
+        val action = j.optString("action")
         when (action) {
             "cam_on" -> startCapture()
             "cam_off" -> stopCapture()
@@ -399,6 +501,11 @@ class CameraService : Service() {
             "reboot" -> ownerReboot()
             "stayon_on" -> setStayOn(true)
             "stayon_off" -> setStayOn(false)
+            "locate" -> reportLocation()
+            "dim" -> setBrightness(true)
+            "bright" -> setBrightness(false)
+            "msg" -> showOverlayMessage(j.optString("text").ifBlank { "Mesaj" })
+            "autolock" -> setAutoLock()
             "bye" -> disposePeer()
         }
         if (action in setOf("cam_on", "cam_off", "mic_on", "mic_off")) publishStatus()
@@ -456,6 +563,7 @@ class CameraService : Service() {
         statusHandler.removeCallbacks(statusRunnable)
         if (recording) stopRecording()
         if (sirenOn) stopSiren()
+        try { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).let { removeOverlay(it) } } catch (_: Exception) {}
         disposePeer()
         signaling?.close(); signaling = null
         try { motionSink?.let { videoTrack?.removeSink(it) } } catch (_: Exception) {}

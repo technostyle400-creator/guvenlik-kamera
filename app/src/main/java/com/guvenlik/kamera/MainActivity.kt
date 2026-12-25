@@ -255,6 +255,20 @@ class MainActivity : ComponentActivity() {
                     SettingRow("🔑 Admin PIN'ini değiştir", "Varsayılan: 1234") { pinDialog = true }
                 }
 
+                SectionCard("Uzaktan kontrol izinleri") {
+                    val locLauncher = rememberLauncherForActivityResult(
+                        ActivityResultContracts.RequestMultiplePermissions()
+                    ) {}
+                    SettingRow("📍 Konum izni ver", "Uzaktan 'cihazı bul' için") {
+                        locLauncher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION,
+                            Manifest.permission.ACCESS_COARSE_LOCATION))
+                    }
+                    SettingRow("🔆 Parlaklık izni ver", "Uzaktan ekran karartma için (WRITE_SETTINGS)") { grantWriteSettings() }
+                    SettingRow("💬 Ekran üzeri mesaj izni", "Uzaktan mesaj göstermek için (overlay)") { grantOverlay() }
+                    Text("Bu izinleri yalnızca kendi kamera telefonunda ver.",
+                        style = MaterialTheme.typography.labelSmall, color = Muted)
+                }
+
                 Text("Yalnızca kendi cihazlarınızda ve rızası olanların ortamında kullanın.",
                     style = MaterialTheme.typography.labelSmall, color = Muted,
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
@@ -331,6 +345,8 @@ class MainActivity : ComponentActivity() {
         var alertsOn by remember { mutableStateOf(AlertService.running) }
         var talking by remember { mutableStateOf(false) }
         var recording by remember { mutableStateOf(false) }
+        var lastLoc by remember { mutableStateOf<Triple<Double, Double, Float>?>(null) }
+        var msgDialog by remember { mutableStateOf(false) }
 
         val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { g ->
             if (g || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) { AlertService.start(ctx, room); alertsOn = true }
@@ -344,7 +360,8 @@ class MainActivity : ComponentActivity() {
             AdminViewer(ctx, renderer,
                 onState = { s -> status = s },
                 onMotion = { ts -> lastMotion = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ts)) },
-                onStatus = { j -> device = j })
+                onStatus = { j -> device = j },
+                onLocation = { lat, lon, acc -> lastLoc = Triple(lat, lon, acc) })
         }
         DisposableEffect(Unit) { viewer.start(room); onDispose { viewer.stop() } }
         LaunchedEffect(talking) { viewer.talk(talking) }
@@ -452,9 +469,58 @@ class MainActivity : ComponentActivity() {
                     ) { Text(if (alertsOn) "🔔 Bildirimler açık (kapat)" else "🔕 Hareket bildirimlerini aç") }
                 }
 
+                SectionCard("Uzaktan cihaz") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onClick = { viewer.locate() }, Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp)) { Text("📍 Konumu getir") }
+                        OutlinedButton(onClick = { msgDialog = true }, Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp)) { Text("💬 Mesaj gönder") }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onClick = { viewer.dim() }, Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp)) { Text("🌑 Karart") }
+                        OutlinedButton(onClick = { viewer.bright() }, Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp)) { Text("🔆 Parlat") }
+                    }
+                    OutlinedButton(onClick = { viewer.autoLock() }, Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)) { Text("⏱ Oto-kilit (15 sn)") }
+                    lastLoc?.let { (lat, lon, acc) ->
+                        Surface(color = SurfaceC2, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(12.dp)) {
+                                Text("📍 Konum: %.5f, %.5f (±%.0fm)".format(lat, lon, acc),
+                                    style = MaterialTheme.typography.bodySmall, color = OnBg)
+                                TextButton(onClick = {
+                                    try {
+                                        startActivity(Intent(Intent.ACTION_VIEW,
+                                            Uri.parse("geo:$lat,$lon?q=$lat,$lon(Kamera)")))
+                                    } catch (_: Exception) {}
+                                }) { Text("Haritada aç") }
+                            }
+                        }
+                    }
+                }
+
                 DeviceStatusCard(device)
                 Spacer(Modifier.height(16.dp))
             }
+        }
+
+        if (msgDialog) {
+            var txt by remember { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { msgDialog = false },
+                title = { Text("Kamera telefonuna mesaj") },
+                text = {
+                    OutlinedTextField(value = txt, onValueChange = { txt = it },
+                        placeholder = { Text("Ekranda gösterilecek mesaj") }, modifier = Modifier.fillMaxWidth())
+                },
+                confirmButton = {
+                    TextButton(enabled = txt.isNotBlank(), onClick = {
+                        viewer.sendMessage(txt.trim()); msgDialog = false
+                    }) { Text("Gönder") }
+                },
+                dismissButton = { TextButton(onClick = { msgDialog = false }) { Text("İptal") } }
+            )
         }
     }
 
@@ -622,6 +688,18 @@ class MainActivity : ComponentActivity() {
                 .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, DeviceAdmin.component(this))
                 .putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
                     "Uzaktan ekran kilitleme için gereklidir. Yalnızca ekranı kilitler; veri silmez."))
+        } catch (_: Exception) {}
+    }
+
+    private fun grantWriteSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
+        } catch (_: Exception) {}
+    }
+
+    private fun grantOverlay() {
+        try {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         } catch (_: Exception) {}
     }
 

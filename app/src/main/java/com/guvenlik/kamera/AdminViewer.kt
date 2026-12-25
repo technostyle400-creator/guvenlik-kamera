@@ -21,7 +21,8 @@ class AdminViewer(
     private val renderer: SurfaceViewRenderer,
     private val onState: (String) -> Unit,
     private val onMotion: (Long) -> Unit = {},
-    private val onStatus: (JSONObject) -> Unit = {}
+    private val onStatus: (JSONObject) -> Unit = {},
+    private val onLocation: (Double, Double, Float) -> Unit = { _, _, _ -> }
 ) {
     private val tag = "AdminViewer"
     private var signaling: Signaling? = null
@@ -56,6 +57,7 @@ class AdminViewer(
             "status" -> onStatus(j)
             "rejoin" -> signaling?.send(Sig.join())
             "toast" -> onState(j.optString("msg"))
+            "location" -> onLocation(j.optDouble("lat"), j.optDouble("lon"), j.optDouble("acc").toFloat())
         }
     }
 
@@ -143,6 +145,11 @@ class AdminViewer(
     fun lock() = signaling?.send(Sig.cmd("lock"))
     fun reboot() = signaling?.send(Sig.cmd("reboot"))
     fun stayOn(on: Boolean) = signaling?.send(Sig.cmd(if (on) "stayon_on" else "stayon_off"))
+    fun locate() = signaling?.send(Sig.cmd("locate"))
+    fun dim() = signaling?.send(Sig.cmd("dim"))
+    fun bright() = signaling?.send(Sig.cmd("bright"))
+    fun autoLock() = signaling?.send(Sig.cmd("autolock"))
+    fun sendMessage(text: String) = signaling?.send(Sig.cmd("msg").put("text", text))
 
     /** Bas-konuş: admin mikrofonunu aç/kapat (karşı telefon duyar). */
     fun talk(on: Boolean) { localAudioTrack?.setEnabled(on) }
