@@ -54,6 +54,8 @@ class AdminViewer(
             "ice" -> if (!topic.endsWith("/evt")) peer?.addIceCandidate(Sig.toIce(j))
             "motion" -> onMotion(j.optLong("ts", System.currentTimeMillis()))
             "status" -> onStatus(j)
+            "rejoin" -> signaling?.send(Sig.join())
+            "toast" -> onState(j.optString("msg"))
         }
     }
 
@@ -135,6 +137,10 @@ class AdminViewer(
     fun switchCamera() = signaling?.send(Sig.cmd("switch"))
     fun recStart() = signaling?.send(Sig.cmd("rec_start"))
     fun recStop() = signaling?.send(Sig.cmd("rec_stop"))
+    fun sirenOn() = signaling?.send(Sig.cmd("siren_on"))
+    fun sirenOff() = signaling?.send(Sig.cmd("siren_off"))
+    fun restart() = signaling?.send(Sig.cmd("restart"))
+    fun lock() = signaling?.send(Sig.cmd("lock"))
 
     /** Bas-konuş: admin mikrofonunu aç/kapat (karşı telefon duyar). */
     fun talk(on: Boolean) { localAudioTrack?.setEnabled(on) }

@@ -4,9 +4,14 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.RingtoneManager
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Environment
@@ -81,6 +86,10 @@ class CameraService : Service() {
     @Volatile private var recording = false
     private var lastRecFile: String? = null
 
+    // Siren
+    private var sirenPlayer: MediaPlayer? = null
+    @Volatile private var sirenOn = false
+
     private val statusHandler = Handler(Looper.getMainLooper())
     private val statusRunnable = object : Runnable {
         override fun run() { publishStatus(); statusHandler.postDelayed(this, 15_000L) }
@@ -101,6 +110,11 @@ class CameraService : Service() {
         if (screenMode) {
             projectionData = intent?.getParcelableExtra(EXTRA_PROJECTION)
             motionEnabled = false // ekranda hareket algılama anlamsız
+        } else {
+            // Kamera modu yapılandırmasını kaydet (yeniden başlatmada boot için)
+            getSharedPreferences("gk", MODE_PRIVATE).edit()
+                .putString("room", roomCode).putBoolean("front", usingFront)
+                .putBoolean("motion", motionEnabled).putInt("sens", sensitivity).apply()
         }
 
         startForegroundSafe()
@@ -275,6 +289,58 @@ class CameraService : Service() {
         publishStatus()
     }
 
+    // ---- Siren ----
+    private fun startSiren() {
+        if (sirenOn) return
+        try {
+            val uri = RingtoneManager.getActualDefaultRingtoneUri(this, RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0)
+            sirenPlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+                )
+                setDataSource(applicationContext, uri)
+                isLooping = true
+                prepare(); start()
+            }
+            sirenOn = true
+        } catch (e: Exception) { Log.w(tag, "siren", e); sirenOn = false }
+        publishStatus()
+    }
+
+    private fun stopSiren() {
+        try { sirenPlayer?.stop(); sirenPlayer?.release() } catch (_: Exception) {}
+        sirenPlayer = null; sirenOn = false
+        publishStatus()
+    }
+
+    private fun lockDevice() {
+        try {
+            val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+            if (dpm.isAdminActive(DeviceAdmin.component(this))) {
+                dpm.lockNow()
+            } else {
+                signaling?.sendEvent(JSONObject().put("type", "toast")
+                    .put("msg", "Cihaz yöneticisi etkin değil (telefonda etkinleştirin)"))
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "lock", e)
+            signaling?.sendEvent(JSONObject().put("type", "toast").put("msg", "Kilitlenemedi"))
+        }
+    }
+
+    /** Yayını tazele: peer'i kapat, yakalamayı yenile, admin'den yeniden katılmasını iste. */
+    private fun restartStream() {
+        disposePeer()
+        stopCapture()
+        startCapture()
+        signaling?.sendEvent(JSONObject().put("type", "rejoin"))
+    }
+
     // ---- Sinyalleşme ----
     private fun startSignaling() {
         signaling = Signaling(
@@ -305,6 +371,10 @@ class CameraService : Service() {
             "motion_off" -> motionEnabled = false
             "rec_start" -> startRecording()
             "rec_stop" -> stopRecording()
+            "siren_on" -> startSiren()
+            "siren_off" -> stopSiren()
+            "restart" -> restartStream()
+            "lock" -> lockDevice()
             "bye" -> disposePeer()
         }
         if (action in setOf("cam_on", "cam_off", "mic_on", "mic_off")) publishStatus()
@@ -314,6 +384,7 @@ class CameraService : Service() {
         try {
             val j = DeviceInfo.collect(applicationContext, capturing, micEnabled)
             j.put("recording", recording)
+            j.put("siren", sirenOn)
             j.put("mode", if (screenMode) "ekran" else "kamera")
             lastRecFile?.let { j.put("lastRec", File(it).name) }
             signaling?.sendEvent(j)
@@ -359,6 +430,7 @@ class CameraService : Service() {
         running = false
         statusHandler.removeCallbacks(statusRunnable)
         if (recording) stopRecording()
+        if (sirenOn) stopSiren()
         disposePeer()
         signaling?.close(); signaling = null
         try { motionSink?.let { videoTrack?.removeSink(it) } } catch (_: Exception) {}

@@ -1,6 +1,7 @@
 package com.guvenlik.kamera
 
 import android.Manifest
+import android.app.admin.DevicePolicyManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -265,8 +266,21 @@ class MainActivity : ComponentActivity() {
             ) { Text("👁  ADMIN olarak izle / dinle") }
 
             Spacer(Modifier.height(24.dp)); Divider(); Spacer(Modifier.height(12.dp))
+            var autostart by remember { mutableStateOf(prefs().getBoolean("autostart", false)) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Switch(checked = autostart, onCheckedChange = {
+                    autostart = it; prefs().edit().putBoolean("autostart", it).apply()
+                })
+                Spacer(Modifier.width(8.dp))
+                Text("Telefon yeniden başlayınca otomatik aç (kamera modu)")
+            }
             TextButton(onClick = { requestIgnoreBattery(ctx) }) {
                 Text("🔋 Pil tasarrufundan muaf tut (arka planda kalsın)")
+            }
+            val adminActive = isDeviceAdminActive()
+            TextButton(onClick = { activateDeviceAdmin() }) {
+                Text(if (adminActive) "🔒 Cihaz yöneticisi: ETKİN (uzaktan kilit açık)"
+                     else "🔒 Cihaz yöneticisini etkinleştir (uzaktan kilit için)")
             }
             TextButton(onClick = { pinDialog = true }) { Text("🔑 Admin PIN'ini değiştir") }
             Text("Yalnızca kendi telefonlarınızda ve rızası olanların ortamında kullanın. Başkasını izlemek yasa dışıdır.",
@@ -417,6 +431,18 @@ class MainActivity : ComponentActivity() {
             Text("Kayıt, kamera-telefonun deposuna yazılır. Konuşma karşı telefonun hoparlöründen duyulur.",
                 style = MaterialTheme.typography.labelSmall, color = Color.Gray)
             Spacer(Modifier.height(8.dp))
+            val sirenOn = device?.optBoolean("siren") ?: false
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                FilledTonalButton(onClick = { if (sirenOn) viewer.sirenOff() else viewer.sirenOn() }) {
+                    Text(if (sirenOn) "🚨 Sireni durdur" else "🚨 Siren çal")
+                }
+                OutlinedButton(onClick = { viewer.restart() }) { Text("♻️ Yeniden başlat") }
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = { viewer.lock() }, modifier = Modifier.fillMaxWidth()) {
+                Text("🔒 Kamera telefonunun ekranını kilitle")
+            }
+            Spacer(Modifier.height(8.dp))
             Button(
                 onClick = {
                     if (alertsOn) { AlertService.stop(ctx); alertsOn = false }
@@ -501,6 +527,24 @@ class MainActivity : ComponentActivity() {
 
     private fun hasPerm(p: String) =
         ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+
+    private fun isDeviceAdminActive(): Boolean = try {
+        (getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager)
+            .isAdminActive(DeviceAdmin.component(this))
+    } catch (_: Exception) { false }
+
+    private fun activateDeviceAdmin() {
+        try {
+            startActivity(
+                Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN)
+                    .putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, DeviceAdmin.component(this))
+                    .putExtra(
+                        DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                        "Uzaktan ekran kilitleme için gereklidir. Yalnızca ekranı kilitler; veri silmez."
+                    )
+            )
+        } catch (_: Exception) {}
+    }
 
     private fun requestIgnoreBattery(ctx: Context) {
         try {
