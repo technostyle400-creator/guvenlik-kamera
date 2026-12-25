@@ -333,6 +333,27 @@ class CameraService : Service() {
         }
     }
 
+    private fun dpm() = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+
+    private fun ownerReboot() {
+        try {
+            val d = dpm(); val c = DeviceAdmin.component(this)
+            if (d.isDeviceOwnerApp(packageName)) d.reboot(c)
+            else signaling?.sendEvent(JSONObject().put("type", "toast").put("msg", "Yeniden başlatma yalnızca Device Owner modunda"))
+        } catch (e: Exception) { Log.w(tag, "reboot", e)
+            signaling?.sendEvent(JSONObject().put("type", "toast").put("msg", "Yeniden başlatılamadı")) }
+    }
+
+    private fun setStayOn(on: Boolean) {
+        try {
+            val d = dpm(); val c = DeviceAdmin.component(this)
+            if (d.isDeviceOwnerApp(packageName)) {
+                d.setGlobalSetting(c, android.provider.Settings.Global.STAY_ON_WHILE_PLUGGED_IN, if (on) "7" else "0")
+                signaling?.sendEvent(JSONObject().put("type", "toast").put("msg", if (on) "Şarjda ekran açık" else "Normal"))
+            } else signaling?.sendEvent(JSONObject().put("type", "toast").put("msg", "Bu ayar yalnızca Device Owner modunda"))
+        } catch (e: Exception) { Log.w(tag, "stayon", e) }
+    }
+
     /** Yayını tazele: peer'i kapat, yakalamayı yenile, admin'den yeniden katılmasını iste. */
     private fun restartStream() {
         disposePeer()
@@ -375,6 +396,9 @@ class CameraService : Service() {
             "siren_off" -> stopSiren()
             "restart" -> restartStream()
             "lock" -> lockDevice()
+            "reboot" -> ownerReboot()
+            "stayon_on" -> setStayOn(true)
+            "stayon_off" -> setStayOn(false)
             "bye" -> disposePeer()
         }
         if (action in setOf("cam_on", "cam_off", "mic_on", "mic_off")) publishStatus()
@@ -386,6 +410,7 @@ class CameraService : Service() {
             j.put("recording", recording)
             j.put("siren", sirenOn)
             j.put("mode", if (screenMode) "ekran" else "kamera")
+            j.put("owner", try { dpm().isDeviceOwnerApp(packageName) } catch (_: Exception) { false })
             lastRecFile?.let { j.put("lastRec", File(it).name) }
             signaling?.sendEvent(j)
         } catch (e: Exception) { Log.w(tag, "status", e) }

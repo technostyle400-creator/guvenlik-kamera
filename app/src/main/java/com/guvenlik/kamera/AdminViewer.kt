@@ -141,6 +141,8 @@ class AdminViewer(
     fun sirenOff() = signaling?.send(Sig.cmd("siren_off"))
     fun restart() = signaling?.send(Sig.cmd("restart"))
     fun lock() = signaling?.send(Sig.cmd("lock"))
+    fun reboot() = signaling?.send(Sig.cmd("reboot"))
+    fun stayOn(on: Boolean) = signaling?.send(Sig.cmd(if (on) "stayon_on" else "stayon_off"))
 
     /** Bas-konuş: admin mikrofonunu aç/kapat (karşı telefon duyar). */
     fun talk(on: Boolean) { localAudioTrack?.setEnabled(on) }
